@@ -4,5 +4,6 @@ members = [
     "dkls23-core",
     "dkls23-secp256k1",
     "dkls23-secp256r1",
+    "dkls23-secp521r1",
 ]
 resolver = "2"

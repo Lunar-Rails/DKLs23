@@ -1,0 +1,28 @@
+[package]
+name = "dkls23-secp521r1"
+version = "0.6.2"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0 OR MIT"
+description = "DKLs23 Threshold ECDSA — secp521r1 / NIST P-521 (experimental)"
+repository = "https://github.com/0xCarbon/DKLs23"
+readme = "README.md"
+publish = false
+
+[dependencies]
+dkls23-core = { version = "0.6.2", path = "../dkls23-core", default-features = false }
+elliptic-curve = { version = "0.14.1", features = ["sec1"] }
+p521 = { version = "0.14.1", features = ["group-digest"] }
+hex = "0.4"
+
+[dev-dependencies]
+group = { version = "0.14", default-features = false }
+k256 = { version = "0.14", features = ["group-digest", "serde"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+serde = "1.0"
+sha2 = "0.11"
+
+[features]
+default = ["serde"]
+serde = ["dkls23-core/serde", "p521/serde"]
+insecure-rng = ["dkls23-core/insecure-rng"]

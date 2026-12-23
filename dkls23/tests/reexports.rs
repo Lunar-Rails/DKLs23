@@ -12,6 +12,17 @@ fn secp256k1_reexports() {
     );
 }
 
+#[cfg(feature = "secp521r1")]
+#[test]
+fn secp521r1_reexports() {
+    let _: Option<dkls23::protocols::Party<p521::NistP521>> = None::<dkls23::secp521r1::Party>;
+    let pk = p521::AffinePoint::GENERATOR;
+    assert_eq!(
+        dkls23::secp521r1::public_key_hex(&pk),
+        dkls23_secp521r1::public_key_hex(&pk)
+    );
+}
+
 #[cfg(feature = "secp256r1")]
 #[test]
 fn secp256r1_reexports() {

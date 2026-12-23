@@ -6,6 +6,7 @@
 //! - `secp256k1` (default): `secp256k1` — Ethereum, Bitcoin, Litecoin,
 //!   Dogecoin, Bitcoin Cash, Cosmos, TRON, XRP, Filecoin, Tezos
 //! - `secp256r1`: `secp256r1` — NEO3, Sui, Tezos
+//! - `secp521r1`: `secp521r1` — NIST P-521, experimental, no chain
 //! - `serde` (default): serialization of key shares and protocol messages
 //!
 //! ```toml
@@ -32,3 +33,8 @@ pub use dkls23_secp256k1 as secp256k1;
 /// derivation.
 #[cfg(feature = "secp256r1")]
 pub use dkls23_secp256r1 as secp256r1;
+
+/// NIST P-521 instantiation (experimental): type aliases only, since no
+/// chain signs on this curve.
+#[cfg(feature = "secp521r1")]
+pub use dkls23_secp521r1 as secp521r1;
