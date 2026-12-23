@@ -6,10 +6,10 @@
 use elliptic_curve::ops::Reduce;
 use elliptic_curve::{CurveArithmetic, FieldBytes};
 use group::{Curve as GroupCurve, GroupEncoding};
-use hash2curve::GroupDigest;
+use hash2curve::{GroupDigest, MapToCurve};
 use sha2::{Digest, Sha256};
 
-use crate::curve::DklsCurve;
+use crate::curve::{scalar_len, DklsCurve};
 use crate::SECURITY;
 
 /// Represents the output of the hash function.
@@ -44,13 +44,36 @@ pub fn tagged_hash(tag: &[u8], components: &[&[u8]]) -> HashOutput {
 }
 
 /// Length-delimited tagged hash with result as a scalar.
+///
+/// Where a scalar is as long as a SHA-256 output (secp256k1, P-256), it is
+/// the output of [`tagged_hash`] reduced modulo the group order.
+///
+/// A SHA-256 output is not a uniform scalar of a larger group: on P-521 it
+/// would leave the top 265 bits at zero, and a zero share or an OT pad made
+/// from it would mask only the low 256 bits of the value it hides. Such a
+/// curve uses RFC 9380 `hash_to_field` over its scalar field instead, with the
+/// `expand_message` of its own suite (SHA-512 on P-521). The DST is
+/// `tag || "-scalar-with-" || suite_id`, and the message is the
+/// length-delimited encoding of `components` used by [`tagged_hash`].
+///
+/// # Panics
+///
+/// Panics if the curve's `expand_message` rejects the input, which the XMD
+/// suites never do (see [`tagged_hash_as_point`]).
 #[must_use]
-pub fn tagged_hash_as_scalar<C: CurveArithmetic>(tag: &[u8], components: &[&[u8]]) -> C::Scalar
-where
-    C::Scalar: Reduce<FieldBytes<C>>,
-{
-    let as_bytes = zeroize::Zeroizing::new(tagged_hash(tag, components));
-    reduce_hash_to_scalar::<C>(&as_bytes)
+pub fn tagged_hash_as_scalar<C: DklsCurve>(tag: &[u8], components: &[&[u8]]) -> C::Scalar {
+    if scalar_len::<C>() == SECURITY as usize {
+        let as_bytes = zeroize::Zeroizing::new(tagged_hash(tag, components));
+        return reduce_hash_to_scalar::<C>(&as_bytes);
+    }
+
+    // Components can be secret (seeds), so the encoding is wiped on drop.
+    let msg = zeroize::Zeroizing::new(length_delimited(components));
+    hash2curve::hash_to_scalar::<C, <C as GroupDigest>::ExpandMsg, <C as MapToCurve>::Length>(
+        &[&msg],
+        &[tag, b"-scalar-with-", C::HASH_TO_CURVE_ID],
+    )
+    .expect("DST and output length are within RFC 9380 limits")
 }
 
 /// Length-delimited tagged hash with result as a curve point.
@@ -66,15 +89,21 @@ where
 /// # Panics
 ///
 /// Panics if the curve's `expand_message` rejects the input. The XMD suites
-/// of secp256k1 and P-256 never do: a DST over 255 bytes is hashed down as
-/// RFC 9380 specifies, and the output length is fixed.
+/// of secp256k1, P-256 and P-521 never do: a DST over 255 bytes is hashed
+/// down as RFC 9380 specifies, and the output length is fixed.
 #[must_use]
 pub fn tagged_hash_as_point<C: DklsCurve>(tag: &[u8], components: &[&[u8]]) -> C::AffinePoint {
+    hash_to_curve::<C>(tag, &length_delimited(components))
+}
+
+/// `len(component_0)||component_0||...`, the message both RFC 9380 oracles
+/// hash.
+fn length_delimited(components: &[&[u8]]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(components.iter().map(|c| 8 + c.len()).sum::<usize>());
     for component in components {
         append_len_prefixed(&mut msg, component);
     }
-    hash_to_curve::<C>(tag, &msg)
+    msg
 }
 
 /// RFC 9380 `hash_to_curve` of `msg` with DST `tag || "-with-" || suite_id`.
@@ -84,7 +113,8 @@ fn hash_to_curve<C: DklsCurve>(tag: &[u8], msg: &[u8]) -> C::AffinePoint {
         .to_affine()
 }
 
-/// Reduce a 32-byte hash output into a scalar for curve `C`.
+/// Reduce a 32-byte hash output into a scalar for curve `C`, whose scalars
+/// are 32 bytes long.
 ///
 /// Uses `Reduce<FieldBytes<C>>` which is already a bound on `CurveArithmetic::Scalar`.
 fn reduce_hash_to_scalar<C: CurveArithmetic>(hash: &HashOutput) -> C::Scalar

@@ -85,8 +85,10 @@ pub struct SignData {
     pub sign_id: Vec<u8>,
     /// Vector containing the indices of the parties participating in the protocol (without us).
     pub counterparties: Vec<PartyIndex>,
-    /// Hash of message being signed.
-    pub message_hash: HashOutput,
+    /// Hash of message being signed: a SHA-256, SHA-384 or SHA-512 digest
+    /// that is no longer than the group order. A 256-bit curve therefore
+    /// signs a 32-byte digest only, and P-521 any of the three.
+    pub message_hash: Vec<u8>,
 }
 
 // STRUCTS FOR MESSAGES TO TRANSMIT IN COMMUNICATION ROUNDS.
@@ -289,6 +291,23 @@ mod message_tags {
 
 /// Implementations related to the `DKLs23` signing protocol ([read more](self)).
 impl<C: DklsCurve> Party<C> {
+    /// The message hash as the scalar ECDSA signs.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the hash has a length the curve does not sign
+    /// (see [`SignData::message_hash`]).
+    fn message_scalar(&self, data: &SignData) -> Result<C::Scalar, Abort> {
+        message_hash_to_scalar::<C>(&data.message_hash).ok_or_else(|| {
+            Abort::recoverable(
+                self.party_index,
+                AbortReason::InvalidMessageHashLength {
+                    got: data.message_hash.len(),
+                },
+            )
+        })
+    }
+
     /// The signer set (us and the counterparties), sorted.
     fn signers(data: &SignData, us: PartyIndex) -> Vec<u8> {
         let mut signers: Vec<u8> = data
@@ -451,9 +470,9 @@ impl<C: DklsCurve> Party<C> {
     ///
     /// # Errors
     ///
-    /// Will return `Err` if the number of counterparties is wrong, if any
-    /// party index is out of range, or if the counterparty list contains our
-    /// own index.
+    /// Will return `Err` if the message hash has a length the curve does not
+    /// sign, if the number of counterparties is wrong, if any party index is
+    /// out of range, or if the counterparty list contains our own index.
     #[allow(clippy::type_complexity)]
     pub fn sign_phase1(
         &self,
@@ -466,6 +485,8 @@ impl<C: DklsCurve> Party<C> {
         ),
         Abort,
     > {
+        self.message_scalar(data)?;
+
         // Step 4 - Check if we have the correct number of counter parties.
         if data.counterparties.len() != (self.parameters.threshold - 1) as usize {
             return Err(Abort::recoverable(
@@ -1084,7 +1105,7 @@ impl<C: DklsCurve> Party<C> {
 
         let x_coord = hex::encode(total_instance_point.x());
         // There is no salt because the hash function here is always the same.
-        let msg_scalar = reduce_hash_bytes::<C>(&data.message_hash);
+        let msg_scalar = self.message_scalar(data)?;
         let rx_scalar = reduce_hex_bytes::<C>(&x_coord);
         let w = (msg_scalar * unique_kept.inversion_mask) + (v * rx_scalar);
 
@@ -1115,8 +1136,9 @@ impl<C: DklsCurve> Party<C> {
     ///
     /// # Errors
     ///
-    /// Will return `Err` if the final ECDSA signature is invalid
-    /// or if the denominator in signature assembly is zero.
+    /// Will return `Err` if the final ECDSA signature is invalid,
+    /// if the denominator in signature assembly is zero or if the message
+    /// hash has a length the curve does not sign.
     pub fn sign_phase4(
         &self,
         data: &SignData,
@@ -1124,6 +1146,8 @@ impl<C: DklsCurve> Party<C> {
         received: &[Broadcast3to4<C>],
         normalize: bool,
     ) -> Result<(String, u8), Abort> {
+        let msg_scalar = self.message_scalar(data)?;
+
         // Step 10
 
         let mut numerator = <C::Scalar as Field>::ZERO;
@@ -1167,7 +1191,6 @@ impl<C: DklsCurve> Party<C> {
         // recovery id. We compute R in the same way that we did in verify_ecdsa_signature:
         // R = (G * msg_hash + pk * r_x) / s
         let rx_scalar = reduce_hex_bytes::<C>(x_coord);
-        let msg_scalar = reduce_hash_bytes::<C>(&data.message_hash);
         let generator = <C::AffinePoint as CurveAffine>::generator();
         let first = generator * msg_scalar;
         let second = self.pk * rx_scalar;
@@ -1225,13 +1248,26 @@ fn parse_hex_to_scalar<C: DklsCurve>(hex_value: &str) -> Option<C::Scalar> {
     Option::from(<C::Scalar as PrimeField>::from_repr(*field_bytes))
 }
 
-/// Reduces a 32-byte hash output into a scalar for curve `C`.
-fn reduce_hash_bytes<C: DklsCurve>(hash: &HashOutput) -> C::Scalar {
-    let field_bytes: &elliptic_curve::FieldBytes<C> = hash
-        .as_slice()
-        .try_into()
-        .expect("hash output length matches field size");
-    <C::Scalar as Reduce<elliptic_curve::FieldBytes<C>>>::reduce(field_bytes)
+/// Lengths in bytes of a message hash: SHA-256, SHA-384 and SHA-512.
+const MESSAGE_HASH_LENGTHS: [usize; 3] = [32, 48, 64];
+
+/// Interprets a message hash as the scalar ECDSA signs for curve `C`.
+///
+/// ECDSA takes a digest no longer than the group order as an integer, so the
+/// hash is zero-extended to the length of a scalar and reduced. A longer
+/// digest would have to be truncated first, which is not done here: the
+/// function returns `None` unless the hash is one of
+/// [`MESSAGE_HASH_LENGTHS`] and no longer than the order.
+fn message_hash_to_scalar<C: DklsCurve>(hash: &[u8]) -> Option<C::Scalar> {
+    let order_bits = <C::Scalar as PrimeField>::NUM_BITS as usize;
+    if !MESSAGE_HASH_LENGTHS.contains(&hash.len()) || 8 * hash.len() > order_bits {
+        return None;
+    }
+
+    let mut field_bytes = elliptic_curve::FieldBytes::<C>::default();
+    let padding = field_bytes.len() - hash.len();
+    field_bytes[padding..].copy_from_slice(hash);
+    Some(<C::Scalar as Reduce<elliptic_curve::FieldBytes<C>>>::reduce(&field_bytes))
 }
 
 /// Reduces a hex string into a scalar for curve `C`.
@@ -1247,14 +1283,19 @@ fn reduce_hex_bytes<C: DklsCurve>(hex_value: &str) -> C::Scalar {
 
 /// Usual verifying function from ECDSA.
 ///
-/// It receives a message already in bytes.
+/// It receives the hash of the message (see [`SignData::message_hash`] for
+/// the lengths a curve takes; any other is refused).
 #[must_use]
 pub fn verify_ecdsa_signature<C: DklsCurve>(
-    msg: &HashOutput,
+    msg: &[u8],
     pk: &C::AffinePoint,
     x_coord: &str,
     signature: &str,
 ) -> bool {
+    let Some(msg_scalar) = message_hash_to_scalar::<C>(msg) else {
+        return false;
+    };
+
     // No signature is valid under the identity: it is not a public key.
     if *pk == <C::AffinePoint as CurveAffine>::identity() {
         return false;
@@ -1278,7 +1319,6 @@ pub fn verify_ecdsa_signature<C: DklsCurve>(
         None => return false,
     };
 
-    let msg_scalar = reduce_hash_bytes::<C>(msg);
     let first = msg_scalar * inverse_s;
     let second = rx_as_scalar * inverse_s;
 
@@ -1363,7 +1403,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: message_to_sign,
+                    message_hash: message_to_sign.to_vec(),
                 },
             );
         }
@@ -1526,7 +1566,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: message_to_sign,
+                    message_hash: message_to_sign.to_vec(),
                 },
             );
         }
@@ -1905,7 +1945,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: message_to_sign,
+                    message_hash: message_to_sign.to_vec(),
                 },
             );
         }
@@ -2042,7 +2082,7 @@ mod tests {
                 .random::<[u8; crate::utilities::ID_LEN]>()
                 .to_vec(),
             counterparties: vec![PartyIndex::new(2).unwrap()],
-            message_hash: tagged_hash(b"test-sign", &[b"Message to sign!"]),
+            message_hash: tagged_hash(b"test-sign", &[b"Message to sign!"]).to_vec(),
         };
 
         let received = vec![Broadcast3to4 {
@@ -2074,6 +2114,50 @@ mod tests {
         ));
     }
 
+    /// A 256-bit curve signs a 32-byte hash and nothing else: a longer
+    /// digest would have to be truncated, a shorter one is not a SHA-2 output.
+    #[test]
+    fn test_message_hash_must_be_32_bytes_on_a_256_bit_curve() {
+        let parameters = Parameters {
+            threshold: 2,
+            share_count: 2,
+        };
+        let session_id = rng::get_rng().random::<[u8; crate::utilities::ID_LEN]>();
+        let secret_key = Scalar::random(&mut rng::get_rng());
+        let (parties, _) =
+            re_key::<TestCurve>(&parameters, &session_id, &secret_key, None, no_address);
+
+        for length in [0, 20, 31, 33, 48, 64] {
+            let data = SignData {
+                sign_id: session_id.to_vec(),
+                counterparties: vec![PartyIndex::new(2).unwrap()],
+                message_hash: vec![7u8; length],
+            };
+
+            let abort = parties[0]
+                .sign_phase1(&data)
+                .expect_err("a hash of another length is not signed");
+            assert_eq!(abort.kind, AbortKind::Recoverable);
+            assert_eq!(
+                abort.reason,
+                AbortReason::InvalidMessageHashLength { got: length }
+            );
+            assert!(!verify_ecdsa_signature::<TestCurve>(
+                &data.message_hash,
+                &parties[0].pk,
+                "",
+                ""
+            ));
+        }
+
+        assert_eq!(
+            message_hash_to_scalar::<TestCurve>(&[0xff; 32]),
+            Some(Scalar::reduce(&U256::from_be_slice(&[0xff; 32])))
+        );
+        assert!(message_hash_to_scalar::<p256::NistP256>(&[0xff; 32]).is_some());
+        assert!(message_hash_to_scalar::<p256::NistP256>(&[0xff; 48]).is_none());
+    }
+
     /// Tests if phase 1 rejects duplicate counterparties.
     #[test]
     fn test_sign_phase1_rejects_duplicate_counterparty() {
@@ -2091,7 +2175,7 @@ mod tests {
                 .random::<[u8; crate::utilities::ID_LEN]>()
                 .to_vec(),
             counterparties: vec![PartyIndex::new(2).unwrap(), PartyIndex::new(2).unwrap()],
-            message_hash: tagged_hash(b"test-sign", &[b"Message to sign!"]),
+            message_hash: tagged_hash(b"test-sign", &[b"Message to sign!"]).to_vec(),
         };
 
         let abort = parties[0]
@@ -2148,7 +2232,7 @@ mod tests {
             SignData {
                 sign_id: sign_id.to_vec(),
                 counterparties: vec![PartyIndex::new(2).unwrap()],
-                message_hash: message_to_sign,
+                message_hash: message_to_sign.to_vec(),
             },
         );
         all_data.insert(
@@ -2156,7 +2240,7 @@ mod tests {
             SignData {
                 sign_id: sign_id.to_vec(),
                 counterparties: vec![PartyIndex::new(1).unwrap()],
-                message_hash: message_to_sign,
+                message_hash: message_to_sign.to_vec(),
             },
         );
 
@@ -2452,7 +2536,7 @@ mod tests {
         let data = SignData {
             sign_id: vec![7u8; crate::utilities::ID_LEN],
             counterparties: vec![two],
-            message_hash: [3u8; 32],
+            message_hash: vec![3u8; 32],
         };
         let mut other_sign_id = data.clone();
         other_sign_id.sign_id[0] ^= 1;

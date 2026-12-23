@@ -68,55 +68,67 @@ pub const KAPPA: u16 = RAW_SECURITY;
 /// This particular number comes from the implementation of `DKLs19`:
 /// <https://gitlab.com/neucrypt/mpecdsa/-/blob/release/src/lib.rs>.
 ///
-/// It has to divide [`BATCH_SIZE`]!
+/// It has to divide the [batch size](batch_size) of every curve!
 const BASE_SECURITY: u16 = 128;
 pub const OT_SECURITY: u16 = BASE_SECURITY + STAT_SECURITY;
-/// The extension execute this number of OT's.
-///
-/// This particular number is the one used in the [multiplication protocol](super::super::multiplication).
-pub const BATCH_SIZE: u16 = RAW_SECURITY + 2 * STAT_SECURITY;
-/// Constant `l'` as in Fig. 10 of `KOS`.
-pub const EXTENDED_BATCH_SIZE: u16 = BATCH_SIZE + OT_SECURITY;
 
-/// Output of pseudo-random generator.
-pub type PRGOutput = [u8; (EXTENDED_BATCH_SIZE / 8) as usize];
+/// Number of OT's the extension executes for curve `C`.
+///
+/// This is the number the [multiplication protocol](super::super::multiplication)
+/// asks for: the bit length of the group order plus twice the statistical
+/// parameter (`DKLs19`, Protocol 1). The consistency check works on blocks of
+/// [`OT_SECURITY`] bits, so the sum is rounded up to a whole number of them:
+/// 416 for a 256-bit order, 832 for P-521.
+#[must_use]
+pub fn batch_size<C: DklsCurve>() -> u16 {
+    batch_size_for_order(<C::Scalar as ff::PrimeField>::NUM_BITS)
+}
+
+fn batch_size_for_order(order_bits: u32) -> u16 {
+    let blocks = (order_bits + 2 * u32::from(STAT_SECURITY)).div_ceil(u32::from(OT_SECURITY));
+    u16::try_from(blocks * u32::from(OT_SECURITY)).expect("batch size fits in a u16")
+}
+
+/// Constant `l'` as in Fig. 10 of `KOS`, for curve `C`.
+#[must_use]
+pub fn extended_batch_size<C: DklsCurve>() -> u16 {
+    batch_size::<C>() + OT_SECURITY
+}
+
+/// Output of pseudo-random generator: [`extended_batch_size`] bits.
+pub type PRGOutput = Vec<u8>;
 /// Encodes an element in the field of 2^`OT_SECURITY` elements.
 pub type FieldElement = [u8; (OT_SECURITY / 8) as usize];
 
 #[cfg(feature = "serde")]
-const PRG_DATA_SIZE: usize = 78;
-#[cfg(feature = "serde")]
-pub fn serialize_vec_prg<S>(data: &[[u8; PRG_DATA_SIZE]], serializer: S) -> Result<S::Ok, S::Error>
+pub fn serialize_vec_prg<S>(data: &[PRGOutput], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
-    let concatenated: Vec<u8> = data.iter().flat_map(|&b| b.to_vec()).collect();
-    serde_bytes::Serialize::serialize(&concatenated, serializer)
+    serde_bytes::Serialize::serialize(&data.concat(), serializer)
 }
 
 #[cfg(feature = "serde")]
-pub fn deserialize_vec_prg<'de, D>(deserializer: D) -> Result<Vec<[u8; PRG_DATA_SIZE]>, D::Error>
+pub fn deserialize_vec_prg<'de, D>(deserializer: D) -> Result<Vec<PRGOutput>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let concatenated: Vec<u8> = serde_bytes::Deserialize::deserialize(deserializer)?;
 
-    // Every such vector holds one PRG output per base OT.
-    let expected = KAPPA as usize * PRG_DATA_SIZE;
-    if concatenated.len() != expected {
+    // Every such vector holds one PRG output per base OT. Their common length
+    // depends on the curve, so it is checked where the vector is used.
+    let rows = KAPPA as usize;
+    if concatenated.is_empty() || !concatenated.len().is_multiple_of(rows) {
         return Err(D::Error::invalid_length(
             concatenated.len(),
             &"KAPPA PRG outputs",
         ));
     }
 
-    concatenated
-        .chunks(PRG_DATA_SIZE)
-        .map(|chunk| {
-            let array: [u8; PRG_DATA_SIZE] = chunk.try_into().map_err(D::Error::custom)?;
-            Ok(array)
-        })
-        .collect()
+    Ok(concatenated
+        .chunks(concatenated.len() / rows)
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 /// Sender's data and methods for the OTE protocol.
@@ -253,12 +265,12 @@ impl OTESender {
     ///
     /// Input: OT width (see the remark [here](super::extension)), correlations for
     /// the points and values transmitted by the receiver. In this case, a correlation
-    /// vector contains [`BATCH_SIZE`] scalars and `input_correlations` contains `ot_width`
+    /// vector contains [`batch_size`] scalars and `input_correlations` contains `ot_width`
     /// correlation vectors.
     ///
     /// Output: Protocol's output and data to be sent to the receiver (the
     /// vector of values tau and our fresh salt).
-    /// The usual output would be just a vector of [`BATCH_SIZE`] scalars.
+    /// The usual output would be just a vector of [`batch_size`] scalars.
     /// However, we are executing the protocol `ot_width` times, so the result
     /// is a vector containing `ot_width` such vectors.
     ///
@@ -275,6 +287,9 @@ impl OTESender {
         input_correlations: &[Vec<C::Scalar>],
         data: &OTEDataToSender,
     ) -> Result<(Vec<Vec<C::Scalar>>, Vec<Vec<C::Scalar>>, OteNonce), ErrorOT> {
+        let batch_size = batch_size::<C>();
+        let row_len = (extended_batch_size::<C>() / 8) as usize;
+
         // The protocol will be executed ot_width times using different input correlations.
         if input_correlations.len() != ot_width as usize {
             return Err(ErrorOT::new(
@@ -282,7 +297,7 @@ impl OTESender {
             ));
         }
         for correlation in input_correlations {
-            if correlation.len() != BATCH_SIZE as usize {
+            if correlation.len() != batch_size as usize {
                 return Err(ErrorOT::new(
                     "A correlation vector has incorrect inner length",
                 ));
@@ -291,7 +306,10 @@ impl OTESender {
         if self.correlation.len() != KAPPA as usize || self.seeds.len() != KAPPA as usize {
             return Err(ErrorOT::new("OTE sender state has incorrect dimensions"));
         }
-        if data.u.len() != KAPPA as usize || data.verify_t.len() != KAPPA as usize {
+        if data.u.len() != KAPPA as usize
+            || data.verify_t.len() != KAPPA as usize
+            || data.u.iter().any(|row| row.len() != row_len)
+        {
             return Err(ErrorOT::new("OTE data has incorrect dimensions"));
         }
 
@@ -311,12 +329,12 @@ impl OTESender {
         // The PRG will be implemented via hash functions.
         let mut extended_seeds: Vec<PRGOutput> = Vec::with_capacity(KAPPA as usize);
         for i in 0..KAPPA {
-            let mut prg: Vec<u8> = Vec::with_capacity((EXTENDED_BATCH_SIZE / 8) as usize); //It may use more capacity.
+            let mut prg: Vec<u8> = Vec::with_capacity(row_len); //It may use more capacity.
 
             // The PRG will given by concatenating "chunks" of hash outputs.
             // The reason for this is that we need more than 256 bits.
             let mut count = 0u16;
-            while prg.len() < (EXTENDED_BATCH_SIZE / 8) as usize {
+            while prg.len() < row_len {
                 let i_bytes = i.to_be_bytes();
                 let count_bytes = count.to_be_bytes();
                 count += 1;
@@ -329,10 +347,9 @@ impl OTESender {
             }
 
             // We remove extra bytes
-            let mut prg_output = [0; (EXTENDED_BATCH_SIZE / 8) as usize];
-            prg_output.clone_from_slice(&prg[0..(EXTENDED_BATCH_SIZE / 8) as usize]);
+            prg.truncate(row_len);
 
-            extended_seeds.push(prg_output);
+            extended_seeds.push(prg);
         }
 
         // Step 3 - No action for the sender.
@@ -341,13 +358,13 @@ impl OTESender {
         // It is computed with the matrix u sent by the receiver.
         let mut q: Vec<PRGOutput> = Vec::with_capacity(KAPPA as usize);
         for i in 0..KAPPA {
-            let mut q_i = [0; (EXTENDED_BATCH_SIZE / 8) as usize];
-            for j in 0..EXTENDED_BATCH_SIZE / 8 {
-                q_i[j as usize] = u8::conditional_select(
+            let mut q_i = vec![0; row_len];
+            for j in 0..row_len {
+                q_i[j] = u8::conditional_select(
                     &0,
-                    &data.u[i as usize][j as usize],
+                    &data.u[i as usize][j],
                     ct::choice(self.correlation[i as usize]),
-                ) ^ extended_seeds[i as usize][j as usize];
+                ) ^ extended_seeds[i as usize][j];
             }
             q.push(q_i);
         }
@@ -359,46 +376,15 @@ impl OTESender {
         // modify this step via the Fiat-Shamir heuristic. Hence, this random value will not
         // be random but it will come from the data that the receiver has to transmit to
         // to the sender. In this case, we will simply hash the matrix u.
-
-        // The constant m in KOS Fig. 10 is BATCH_SIZE/OT_SECURITY = 2. Thus, we need two
-        // pseudorandom numbers chi1 and chi2. They have OT_SECURITY = 208 bits.
-        // We can generate them with a hash.
-
-        // We concatenate the rows of the matrix u.
-        let msg = data.u.concat();
-
-        // We apply the hash and remove extra bytes.
-        let mut chi1 = [0u8; (OT_SECURITY / 8) as usize];
-        let mut chi2 = [0u8; (OT_SECURITY / 8) as usize];
-        chi1.clone_from_slice(
-            &tagged_hash(TAG_OTE_CHI, &[session_id, b"chi1", &msg])[0..(OT_SECURITY / 8) as usize],
-        );
-        chi2.clone_from_slice(
-            &tagged_hash(TAG_OTE_CHI, &[session_id, b"chi2", &msg])[0..(OT_SECURITY / 8) as usize],
-        );
+        let challenges = consistency_challenges(session_id, &data.u, batch_size);
 
         // Step 2 - No action for the sender.
 
         // Step 3 - Verify the values sent by the receiver against our data.
         // We start by computing the verifying vector q (as in KOS, Fig. 10).
         let mut verify_q: Vec<FieldElement> = Vec::with_capacity(KAPPA as usize);
-        for i in 0..KAPPA {
-            // The summation sign on the protocol is just the sum of the following two terms:
-            let prod_qi_1 = field_mul(&q[i as usize][0..(OT_SECURITY / 8) as usize], &chi1)?;
-            let prod_qi_2 = field_mul(
-                &q[i as usize][((OT_SECURITY / 8) as usize)..((2 * OT_SECURITY / 8) as usize)],
-                &chi2,
-            )?;
-
-            //We sum the terms to get q_i.
-            let mut verify_qi = [0u8; (OT_SECURITY / 8) as usize];
-            for k in 0..OT_SECURITY / 8 {
-                verify_qi[k as usize] = prod_qi_1[k as usize]
-                    ^ prod_qi_2[k as usize]
-                    ^ q[i as usize][((2 * OT_SECURITY / 8) + k) as usize];
-            }
-
-            verify_q.push(verify_qi);
+        for q_i in &q {
+            verify_q.push(fold_blocks(q_i, &challenges)?);
         }
 
         // We compute the same thing with the receiver's information.
@@ -431,8 +417,8 @@ impl OTESender {
 
         // TRANSPOSE AND RANDOMIZE
 
-        // Step 1 - We compute the transpose of q and take the first BATCH_SIZE rows.
-        let transposed_q = cut_and_transpose(&q)?;
+        // Step 1 - We compute the transpose of q and take the first batch_size rows.
+        let transposed_q = cut_and_transpose(&q, batch_size)?;
 
         // Step 2 - No action for the sender.
 
@@ -466,9 +452,9 @@ impl OTESender {
         let mut vector_of_v0: Vec<Vec<C::Scalar>> = Vec::with_capacity(ot_width as usize);
         let mut vector_of_v1: Vec<Vec<C::Scalar>> = Vec::with_capacity(ot_width as usize);
         for iteration in 0..ot_width {
-            let mut v0: Vec<C::Scalar> = Vec::with_capacity(BATCH_SIZE as usize);
-            let mut v1: Vec<C::Scalar> = Vec::with_capacity(BATCH_SIZE as usize);
-            for j in 0..BATCH_SIZE {
+            let mut v0: Vec<C::Scalar> = Vec::with_capacity(batch_size as usize);
+            let mut v1: Vec<C::Scalar> = Vec::with_capacity(batch_size as usize);
+            for j in 0..batch_size {
                 // For v1, we compute transposed_q[j] ^ correlation.
                 let mut transposed_qj_plus_correlation = [0u8; (KAPPA / 8) as usize];
                 for i in 0..KAPPA / 8 {
@@ -521,8 +507,8 @@ impl OTESender {
             let v1 = &vector_of_v1[iteration as usize];
             let input_correlation = &input_correlations[iteration as usize];
 
-            let mut tau: Vec<C::Scalar> = Vec::with_capacity(BATCH_SIZE as usize);
-            for j in 0..BATCH_SIZE {
+            let mut tau: Vec<C::Scalar> = Vec::with_capacity(batch_size as usize);
+            for j in 0..batch_size {
                 let tau_j = v1[j as usize] - v0[j as usize] + input_correlation[j as usize];
                 tau.push(tau_j);
             }
@@ -610,20 +596,23 @@ impl OTEReceiver {
     ///
     /// Note that it is the receiver who starts the OTE protocol.
     ///
-    /// Input: [`BATCH_SIZE`] choice bits.
+    /// Input: [`batch_size`] choice bits.
     ///
     /// Output: Extended seeds (used in the next phase) and data to be sent to the sender.
     ///
     /// # Errors
     ///
-    /// Will return `Err` if `choice_bits` does not have length [`BATCH_SIZE`]
+    /// Will return `Err` if `choice_bits` does not have length [`batch_size`]
     /// or if receiver seed vectors have invalid dimensions.
-    pub fn run_phase1(
+    pub fn run_phase1<C: DklsCurve>(
         &self,
         session_id: &[u8],
         choice_bits: &[bool],
     ) -> Result<(Vec<PRGOutput>, OTEDataToSender), ErrorOT> {
-        if choice_bits.len() != BATCH_SIZE as usize {
+        let batch_size = batch_size::<C>();
+        let row_len = (extended_batch_size::<C>() / 8) as usize;
+
+        if choice_bits.len() != batch_size as usize {
             return Err(ErrorOT::new("Choice bits vector has incorrect length"));
         }
         if self.seeds0.len() != KAPPA as usize || self.seeds1.len() != KAPPA as usize {
@@ -649,18 +638,17 @@ impl OTEReceiver {
 
         // For convenience, we also keep the choice bits in "compressed form" as an array of u8.
         // We interpreted extended_choice_bits as a little-endian representation of a number.
-        let mut compressed_extended_bits: Vec<u8> =
-            Vec::with_capacity((EXTENDED_BATCH_SIZE / 8) as usize);
-        for i in 0..EXTENDED_BATCH_SIZE / 8 {
+        let mut compressed_extended_bits: Vec<u8> = Vec::with_capacity(row_len);
+        for i in 0..row_len {
             compressed_extended_bits.push(
-                u8::from(extended_choice_bits[(i * 8) as usize])
-                    | (u8::from(extended_choice_bits[(i * 8 + 1) as usize]) << 1)
-                    | (u8::from(extended_choice_bits[(i * 8 + 2) as usize]) << 2)
-                    | (u8::from(extended_choice_bits[(i * 8 + 3) as usize]) << 3)
-                    | (u8::from(extended_choice_bits[(i * 8 + 4) as usize]) << 4)
-                    | (u8::from(extended_choice_bits[(i * 8 + 5) as usize]) << 5)
-                    | (u8::from(extended_choice_bits[(i * 8 + 6) as usize]) << 6)
-                    | (u8::from(extended_choice_bits[(i * 8 + 7) as usize]) << 7),
+                u8::from(extended_choice_bits[i * 8])
+                    | (u8::from(extended_choice_bits[i * 8 + 1]) << 1)
+                    | (u8::from(extended_choice_bits[i * 8 + 2]) << 2)
+                    | (u8::from(extended_choice_bits[i * 8 + 3]) << 3)
+                    | (u8::from(extended_choice_bits[i * 8 + 4]) << 4)
+                    | (u8::from(extended_choice_bits[i * 8 + 5]) << 5)
+                    | (u8::from(extended_choice_bits[i * 8 + 6]) << 6)
+                    | (u8::from(extended_choice_bits[i * 8 + 7]) << 7),
             );
         }
 
@@ -669,13 +657,13 @@ impl OTEReceiver {
         let mut extended_seeds0: Vec<PRGOutput> = Vec::with_capacity(KAPPA as usize);
         let mut extended_seeds1: Vec<PRGOutput> = Vec::with_capacity(KAPPA as usize);
         for i in 0..KAPPA {
-            let mut prg0: Vec<u8> = Vec::with_capacity((EXTENDED_BATCH_SIZE / 8) as usize); //It may use more capacity.
-            let mut prg1: Vec<u8> = Vec::with_capacity((EXTENDED_BATCH_SIZE / 8) as usize);
+            let mut prg0: Vec<u8> = Vec::with_capacity(row_len); //It may use more capacity.
+            let mut prg1: Vec<u8> = Vec::with_capacity(row_len);
 
             // The PRG will given by concatenating "chunks" of hash outputs.
             // The reason for this is that we need more than 256 bits.
             let mut count = 0u16;
-            while prg0.len() < (EXTENDED_BATCH_SIZE / 8) as usize {
+            while prg0.len() < row_len {
                 let i_bytes = i.to_be_bytes();
                 let count_bytes = count.to_be_bytes();
                 count += 1;
@@ -693,24 +681,22 @@ impl OTEReceiver {
             }
 
             // We remove extra bytes
-            let mut prg0_output = [0; (EXTENDED_BATCH_SIZE / 8) as usize];
-            let mut prg1_output = [0; (EXTENDED_BATCH_SIZE / 8) as usize];
-            prg0_output.clone_from_slice(&prg0[0..(EXTENDED_BATCH_SIZE / 8) as usize]);
-            prg1_output.clone_from_slice(&prg1[0..(EXTENDED_BATCH_SIZE / 8) as usize]);
+            prg0.truncate(row_len);
+            prg1.truncate(row_len);
 
-            extended_seeds0.push(prg0_output);
-            extended_seeds1.push(prg1_output);
+            extended_seeds0.push(prg0);
+            extended_seeds1.push(prg1);
         }
 
         // Step 3 - Compute the matrix u from Fig. 10 in KOS.
         // This matrix will be sent to the sender.
         let mut u: Vec<PRGOutput> = Vec::with_capacity(KAPPA as usize);
         for i in 0..KAPPA {
-            let mut u_i = [0; (EXTENDED_BATCH_SIZE / 8) as usize];
-            for j in 0..EXTENDED_BATCH_SIZE / 8 {
-                u_i[j as usize] = extended_seeds0[i as usize][j as usize]
-                    ^ extended_seeds1[i as usize][j as usize]
-                    ^ compressed_extended_bits[j as usize];
+            let mut u_i = vec![0; row_len];
+            for j in 0..row_len {
+                u_i[j] = extended_seeds0[i as usize][j]
+                    ^ extended_seeds1[i as usize][j]
+                    ^ compressed_extended_bits[j];
             }
             u.push(u_i);
         }
@@ -724,66 +710,14 @@ impl OTEReceiver {
         // modify this step via the Fiat-Shamir heuristic. Hence, this random value will not
         // be random but it will come from the data that the receiver has to transmit to
         // to the sender. In this case, we will simply hash the matrix u.
-
-        // The constant m in KOS Fig. 10 is BATCH_SIZE/OT_SECURITY = 2. Thus, we need two
-        // pseudorandom numbers chi1 and chi2. They have OT_SECURITY = 208 bits.
-        // We can generate them with a hash.
-
-        // We concatenate the rows of the matrix u.
-        let msg = u.concat();
-
-        // We apply the hash and remove extra bytes.
-        let mut chi1 = [0u8; (OT_SECURITY / 8) as usize];
-        let mut chi2 = [0u8; (OT_SECURITY / 8) as usize];
-        chi1.clone_from_slice(
-            &tagged_hash(TAG_OTE_CHI, &[session_id, b"chi1", &msg])[0..(OT_SECURITY / 8) as usize],
-        );
-        chi2.clone_from_slice(
-            &tagged_hash(TAG_OTE_CHI, &[session_id, b"chi2", &msg])[0..(OT_SECURITY / 8) as usize],
-        );
+        let challenges = consistency_challenges(session_id, &u, batch_size);
 
         // Step 2 - We compute the verification values to the sender.
-        // The summation sign on the protocol is just the sum of the following two terms:
-        let prod_x_1 = field_mul(
-            &compressed_extended_bits[0..(OT_SECURITY / 8) as usize],
-            &chi1,
-        )?;
-        let prod_x_2 = field_mul(
-            &compressed_extended_bits
-                [((OT_SECURITY / 8) as usize)..((2 * OT_SECURITY / 8) as usize)],
-            &chi2,
-        )?;
-
-        // We sum the terms to get x.
-        let mut verify_x = [0u8; (OT_SECURITY / 8) as usize];
-        for k in 0..OT_SECURITY / 8 {
-            verify_x[k as usize] = prod_x_1[k as usize]
-                ^ prod_x_2[k as usize]
-                ^ compressed_extended_bits[((2 * OT_SECURITY / 8) + k) as usize];
-        }
+        let verify_x = fold_blocks(&compressed_extended_bits, &challenges)?;
 
         let mut verify_t: Vec<FieldElement> = Vec::with_capacity(KAPPA as usize);
-        for i in 0..KAPPA {
-            // The summation sign on the protocol is just the sum of the following two terms:
-            let prod_ti_1 = field_mul(
-                &extended_seeds0[i as usize][0..(OT_SECURITY / 8) as usize],
-                &chi1,
-            )?;
-            let prod_ti_2 = field_mul(
-                &extended_seeds0[i as usize]
-                    [((OT_SECURITY / 8) as usize)..((2 * OT_SECURITY / 8) as usize)],
-                &chi2,
-            )?;
-
-            //We sum the terms to get t_i.
-            let mut verify_ti = [0u8; (OT_SECURITY / 8) as usize];
-            for k in 0..OT_SECURITY / 8 {
-                verify_ti[k as usize] = prod_ti_1[k as usize]
-                    ^ prod_ti_2[k as usize]
-                    ^ extended_seeds0[i as usize][((2 * OT_SECURITY / 8) + k) as usize];
-            }
-
-            verify_t.push(verify_ti);
+        for t_i in &extended_seeds0 {
+            verify_t.push(fold_blocks(t_i, &challenges)?);
         }
 
         // Step 3 - No action for the receiver.
@@ -807,7 +741,7 @@ impl OTEReceiver {
     /// remark [here](super::extension)), the `extended_seeds` from the previous
     /// phase and the vector of values tau sent by the sender.
     ///
-    /// Output: Protocol's output. The usual output would be just a vector of [`BATCH_SIZE`]
+    /// Output: Protocol's output. The usual output would be just a vector of [`batch_size`]
     /// scalars. However, we are executing the protocol `ot_width` times, so the result
     /// is a vector containing `ot_width` such vectors.
     ///
@@ -825,10 +759,12 @@ impl OTEReceiver {
         extended_seeds: &[PRGOutput],
         vector_of_tau: &[Vec<C::Scalar>],
     ) -> Result<Vec<Vec<C::Scalar>>, ErrorOT> {
+        let batch_size = batch_size::<C>();
+
         // IMPORTANT: Since the sender executed its part with our data ot_width times,
         // our final result will be ot_width times the usual result we would get.
         // But first, we check that the sender gave us a message with the correct length.
-        if choice_bits.len() != BATCH_SIZE as usize {
+        if choice_bits.len() != batch_size as usize {
             return Err(ErrorOT::new("Choice bits vector has incorrect length"));
         }
         if extended_seeds.len() != KAPPA as usize {
@@ -842,7 +778,7 @@ impl OTEReceiver {
             ));
         }
         for tau in vector_of_tau {
-            if tau.len() != BATCH_SIZE as usize {
+            if tau.len() != batch_size as usize {
                 return Err(ErrorOT::new("Tau vector has incorrect inner length"));
             }
         }
@@ -852,8 +788,8 @@ impl OTEReceiver {
 
         // TRANSPOSE AND RANDOMIZE
 
-        // Step 1 - We compute the transpose of extended_seeds and take the first BATCH_SIZE rows.
-        let transposed_t = cut_and_transpose(extended_seeds)?;
+        // Step 1 - We compute the transpose of extended_seeds and take the first batch_size rows.
+        let transposed_t = cut_and_transpose(extended_seeds, batch_size)?;
 
         // Step 2 - We compute the final message. For the final part, it will be better
         // if we compute it in the form of a scalar.
@@ -861,8 +797,8 @@ impl OTEReceiver {
         // As stated for the sender, we run this part ot_width times with varying salts.
         let mut vector_of_v: Vec<Vec<C::Scalar>> = Vec::with_capacity(ot_width as usize);
         for iteration in 0..ot_width {
-            let mut v: Vec<C::Scalar> = Vec::with_capacity(BATCH_SIZE as usize);
-            for j in 0..BATCH_SIZE {
+            let mut v: Vec<C::Scalar> = Vec::with_capacity(batch_size as usize);
+            for j in 0..batch_size {
                 let j_bytes = j.to_be_bytes();
                 let iteration_bytes = iteration.to_be_bytes();
                 v.push(tagged_hash_as_scalar::<C>(
@@ -898,8 +834,8 @@ impl OTEReceiver {
             let v = &vector_of_v[iteration as usize];
             let tau = &vector_of_tau[iteration as usize];
 
-            let mut t_b: Vec<C::Scalar> = Vec::with_capacity(BATCH_SIZE as usize);
-            for j in 0..BATCH_SIZE {
+            let mut t_b: Vec<C::Scalar> = Vec::with_capacity(batch_size as usize);
+            for j in 0..batch_size {
                 let t_b_j = C::Scalar::conditional_select(
                     &<C::Scalar as ff::Field>::ZERO,
                     &tau[j as usize],
@@ -918,11 +854,68 @@ impl OTEReceiver {
 
 // EXTRA FUNCTIONS
 
+/// The pseudorandom values chi of the consistency check, one per block of
+/// [`OT_SECURITY`] choice bits in the batch. Their number is the constant `m`
+/// in Fig. 10 of `KOS`: 2 for a 256-bit order, 4 for P-521.
+///
+/// They have [`OT_SECURITY`] = 208 bits and are generated with a hash of the
+/// matrix `u`.
+fn consistency_challenges(
+    session_id: &[u8],
+    u: &[PRGOutput],
+    batch_size: u16,
+) -> Vec<FieldElement> {
+    // We concatenate the rows of the matrix u.
+    let msg = u.concat();
+
+    (1..=batch_size / OT_SECURITY)
+        .map(|block| {
+            let label = format!("chi{block}");
+
+            // We apply the hash and remove extra bytes.
+            let mut chi = [0u8; (OT_SECURITY / 8) as usize];
+            chi.clone_from_slice(
+                &tagged_hash(TAG_OTE_CHI, &[session_id, label.as_bytes(), &msg])
+                    [0..(OT_SECURITY / 8) as usize],
+            );
+            chi
+        })
+        .collect()
+}
+
+/// The summation of the consistency check in Fig. 10 of `KOS` for one row of
+/// an extended matrix: every block of [`OT_SECURITY`] bits but the last is
+/// multiplied by its chi, and the last one (the random noise) is added as is.
+///
+/// # Errors
+///
+/// Will return `Err` if `row` does not hold one block per chi and the noise.
+fn fold_blocks(row: &[u8], challenges: &[FieldElement]) -> Result<FieldElement, ErrorOT> {
+    const BLOCK: usize = (OT_SECURITY / 8) as usize;
+
+    if row.len() != (challenges.len() + 1) * BLOCK {
+        return Err(ErrorOT::new("OTE row has incorrect length"));
+    }
+
+    let (blocks, noise) = row.split_at(challenges.len() * BLOCK);
+    let mut folded = [0u8; BLOCK];
+    folded.copy_from_slice(noise);
+    for (block, chi) in blocks.as_chunks::<BLOCK>().0.iter().zip(challenges) {
+        let product = field_mul(block, chi)?;
+        for (accumulated, byte) in folded.iter_mut().zip(product) {
+            *accumulated ^= byte;
+        }
+    }
+
+    Ok(folded)
+}
+
 /// Transposes a given matrix.
 ///
-/// This function receives a [`KAPPA`] by [`EXTENDED_BATCH_SIZE`] matrix of booleans,
-/// takes the first [`BATCH_SIZE`] columns and computes the transpose matrix, which
-/// has [`BATCH_SIZE`] rows and [`KAPPA`] columns.
+/// This function receives a [`KAPPA`] by `batch_size + OT_SECURITY` matrix of
+/// booleans (see [`extended_batch_size`]), takes the first `batch_size` columns
+/// and computes the transpose matrix, which has `batch_size` rows and
+/// [`KAPPA`] columns.
 ///
 /// The only problem is that the rows in the input and output are grouped in
 /// bytes, so we have to take some care. For this conversion, we think of
@@ -931,20 +924,26 @@ impl OTEReceiver {
 ///
 /// This code was essentially copied from the function `transposeBooleanMatrix` here:
 /// <https://github.com/coinbase/kryptology/blob/master/pkg/ot/extension/kos/kos.go>.
-pub fn cut_and_transpose(input: &[PRGOutput]) -> Result<Vec<HashOutput>, ErrorOT> {
-    if input.len() != KAPPA as usize {
+///
+/// # Errors
+///
+/// Will return `Err` if `input` does not have [`KAPPA`] rows of
+/// `batch_size + OT_SECURITY` bits.
+pub fn cut_and_transpose(input: &[PRGOutput], batch_size: u16) -> Result<Vec<HashOutput>, ErrorOT> {
+    let row_len = ((batch_size + OT_SECURITY) / 8) as usize;
+    if input.len() != KAPPA as usize || input.iter().any(|row| row.len() != row_len) {
         return Err(ErrorOT::new(
             "Transpose input matrix has incorrect dimensions",
         ));
     }
     // We initialize the output as a zero matrix.
-    let mut output: Vec<HashOutput> = vec![[0u8; (KAPPA / 8) as usize]; BATCH_SIZE as usize];
+    let mut output: Vec<HashOutput> = vec![[0u8; (KAPPA / 8) as usize]; batch_size as usize];
 
     for row_byte in 0..KAPPA / 8 {
         for row_bit_within_byte in 0..8 {
-            // The next loop should go up to EXTENDED_BATCH_SIZE/8 if we wanted
+            // The next loop should go up to the extended batch size if we wanted
             // to compute the actual transpose, so it is here that we do the cut.
-            for column_byte in 0..BATCH_SIZE / 8 {
+            for column_byte in 0..batch_size / 8 {
                 for column_bit_within_byte in 0..8 {
                     // If we see input as a matrix of booleans, we want to
                     // take the element input[row_bit][column_bit].
@@ -1084,6 +1083,9 @@ mod tests {
     type TestCurve = Secp256k1;
     type Scalar = <TestCurve as CurveArithmetic>::Scalar;
 
+    /// [`batch_size`] of [`TestCurve`].
+    const BATCH_SIZE: u16 = 416;
+
     /// The base OT batch must hold exactly `KAPPA` instances on both sides.
     #[test]
     fn test_init_phase2_rejects_wrong_batch_size() {
@@ -1168,7 +1170,7 @@ mod tests {
             receiver_choice_bits.push(rng::get_rng().random());
         }
         let (_, data_to_sender) = ote_receiver
-            .run_phase1(session_id, &receiver_choice_bits)
+            .run_phase1::<TestCurve>(session_id, &receiver_choice_bits)
             .expect("OTE receiver phase1 should succeed");
 
         (ote_sender, sender_input_correlations, data_to_sender)
@@ -1206,9 +1208,91 @@ mod tests {
     /// Tests that transpose helper rejects malformed outer dimensions.
     #[test]
     fn test_cut_and_transpose_rejects_wrong_dimensions() {
-        let malformed = vec![[0u8; (EXTENDED_BATCH_SIZE / 8) as usize]; (KAPPA as usize) - 1];
-        let error = cut_and_transpose(&malformed).expect_err("wrong row count should fail");
+        let row_len = ((BATCH_SIZE + OT_SECURITY) / 8) as usize;
+
+        let malformed = vec![vec![0u8; row_len]; (KAPPA as usize) - 1];
+        let error =
+            cut_and_transpose(&malformed, BATCH_SIZE).expect_err("wrong row count should fail");
         assert!(error.description.contains("incorrect dimensions"));
+
+        let mut malformed = vec![vec![0u8; row_len]; KAPPA as usize];
+        malformed[0].pop();
+        let error = cut_and_transpose(&malformed, BATCH_SIZE).expect_err("short row should fail");
+        assert!(error.description.contains("incorrect dimensions"));
+    }
+
+    /// The batch covers the bits of the group order plus twice the
+    /// statistical parameter, in whole blocks of [`OT_SECURITY`] bits.
+    #[test]
+    fn test_batch_size_follows_the_group_order() {
+        assert_eq!(batch_size::<TestCurve>(), BATCH_SIZE);
+        assert_eq!(batch_size::<p256::NistP256>(), BATCH_SIZE);
+        assert_eq!(extended_batch_size::<TestCurve>(), 624);
+
+        // secp256k1 and P-256, P-384, P-521.
+        for (order_bits, expected) in [(256, 416), (384, 624), (521, 832)] {
+            let batch_size = batch_size_for_order(order_bits);
+            assert_eq!(batch_size, expected);
+            assert_eq!(batch_size % OT_SECURITY, 0);
+            assert!(u32::from(batch_size) >= order_bits + 2 * u32::from(STAT_SECURITY));
+        }
+    }
+
+    /// Every block of a row enters the consistency check: changing any one
+    /// of them changes the folded value.
+    #[test]
+    fn test_fold_blocks_covers_every_block() {
+        const BLOCK: usize = (OT_SECURITY / 8) as usize;
+
+        let session_id = rng::get_rng().random::<[u8; crate::utilities::ID_LEN]>();
+        for batch_size in [BATCH_SIZE, batch_size_for_order(521)] {
+            let blocks = (batch_size / OT_SECURITY) as usize;
+            let row_len = (blocks + 1) * BLOCK;
+            let u: Vec<PRGOutput> = (0..KAPPA)
+                .map(|_| (0..row_len).map(|_| rng::get_rng().random()).collect())
+                .collect();
+
+            let challenges = consistency_challenges(&session_id, &u, batch_size);
+            assert_eq!(challenges.len(), blocks);
+            let distinct: HashSet<FieldElement> = challenges.iter().copied().collect();
+            assert_eq!(distinct.len(), blocks);
+
+            let row = &u[0];
+            let folded = fold_blocks(row, &challenges).unwrap();
+            for block in 0..=blocks {
+                let mut changed = row.clone();
+                changed[block * BLOCK] ^= 1;
+                assert_ne!(fold_blocks(&changed, &challenges).unwrap(), folded);
+            }
+
+            assert!(fold_blocks(&row[1..], &challenges).is_err());
+        }
+    }
+
+    /// The two-block check is the one of the fixed-size implementation:
+    /// `x_1 * chi1 + x_2 * chi2 + x_3` with the labels `chi1` and `chi2`.
+    #[test]
+    fn test_two_block_check_is_unchanged() {
+        const BLOCK: usize = (OT_SECURITY / 8) as usize;
+
+        let session_id = rng::get_rng().random::<[u8; crate::utilities::ID_LEN]>();
+        let u: Vec<PRGOutput> = (0..KAPPA)
+            .map(|_| (0..3 * BLOCK).map(|_| rng::get_rng().random()).collect())
+            .collect();
+        let msg = u.concat();
+
+        let challenges = consistency_challenges(&session_id, &u, BATCH_SIZE);
+        let chi1 = &tagged_hash(TAG_OTE_CHI, &[&session_id, b"chi1", &msg])[..BLOCK];
+        let chi2 = &tagged_hash(TAG_OTE_CHI, &[&session_id, b"chi2", &msg])[..BLOCK];
+        assert_eq!(challenges, [chi1, chi2]);
+
+        let row = &u[0];
+        let product1 = field_mul(&row[..BLOCK], chi1).unwrap();
+        let product2 = field_mul(&row[BLOCK..2 * BLOCK], chi2).unwrap();
+        let expected: Vec<u8> = (0..BLOCK)
+            .map(|k| product1[k] ^ product2[k] ^ row[2 * BLOCK + k])
+            .collect();
+        assert_eq!(fold_blocks(row, &challenges).unwrap().as_slice(), expected);
     }
 
     /// Tests if receiver-side OTE phase 1 rejects malformed choice bit lengths.
@@ -1225,7 +1309,7 @@ mod tests {
 
         let wrong_choice_bits = vec![false; (BATCH_SIZE as usize) - 1];
         let error = ote_receiver
-            .run_phase1(&session_id, &wrong_choice_bits)
+            .run_phase1::<TestCurve>(&session_id, &wrong_choice_bits)
             .expect_err("wrong choice-bit length should fail");
         assert!(error
             .description
@@ -1249,7 +1333,7 @@ mod tests {
             receiver_choice_bits.push(rng::get_rng().random());
         }
         let (extended_seeds, data_to_sender) = ote_receiver
-            .run_phase1(&session_id, &receiver_choice_bits)
+            .run_phase1::<TestCurve>(&session_id, &receiver_choice_bits)
             .expect("OTE receiver phase1 should succeed");
 
         let wrong_choice_bits = vec![false; (BATCH_SIZE as usize) - 1];
@@ -1307,8 +1391,12 @@ mod tests {
         .unwrap();
         let choice_bits = vec![false; BATCH_SIZE as usize];
 
-        let (_, first) = ote_receiver.run_phase1(&session_id, &choice_bits).unwrap();
-        let (_, second) = ote_receiver.run_phase1(&session_id, &choice_bits).unwrap();
+        let (_, first) = ote_receiver
+            .run_phase1::<TestCurve>(&session_id, &choice_bits)
+            .unwrap();
+        let (_, second) = ote_receiver
+            .run_phase1::<TestCurve>(&session_id, &choice_bits)
+            .unwrap();
 
         assert_ne!(first.nonce, second.nonce);
         // The first BATCH_SIZE columns carry the (equal) choice bits; with a
@@ -1384,7 +1472,7 @@ mod tests {
 
         // Phase 1 - Receiver
         let (extended_seeds, data_to_sender) = ote_receiver
-            .run_phase1(&session_id, &receiver_choice_bits)
+            .run_phase1::<TestCurve>(&session_id, &receiver_choice_bits)
             .expect("OTE receiver phase1 should succeed");
 
         // Communication round 1
@@ -1531,7 +1619,7 @@ mod tests {
             receiver_choice_bits.push(rng::get_rng().random());
         }
         let (_, data_to_sender) = ote_receiver
-            .run_phase1(&session_id, &receiver_choice_bits)
+            .run_phase1::<TestCurve>(&session_id, &receiver_choice_bits)
             .expect("OTE receiver phase1 should succeed");
 
         let mut malformed = data_to_sender.clone();
@@ -1567,7 +1655,7 @@ mod tests {
             receiver_choice_bits.push(rng::get_rng().random());
         }
         let (extended_seeds, data_to_sender) = ote_receiver
-            .run_phase1(&session_id, &receiver_choice_bits)
+            .run_phase1::<TestCurve>(&session_id, &receiver_choice_bits)
             .expect("OTE receiver phase1 should succeed");
 
         // Phase 2 - Receiver with malformed sender data.

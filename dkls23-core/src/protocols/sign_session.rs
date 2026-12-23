@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::curve::DklsCurve;
+use crate::curve::{scalar_len, DklsCurve};
 use crate::protocols::signature::EcdsaSignature;
 use crate::protocols::signing::{
     Broadcast3to4, KeepPhase1to2, KeepPhase2to3, SignData, TransmitPhase1to2, TransmitPhase2to3,
@@ -84,8 +84,8 @@ impl<'a, C: DklsCurve> SignSession<'a, C> {
             .party
             .sign_phase4(&self.data, &x_coord, received, normalize)?;
 
-        let mut r = [0u8; 32];
-        let mut s = [0u8; 32];
+        let mut r = vec![0u8; scalar_len::<C>()];
+        let mut s = vec![0u8; scalar_len::<C>()];
         hex::decode_to_slice(&x_coord, &mut r).map_err(|e| {
             Abort::recoverable(
                 self.party.party_index,
@@ -152,7 +152,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: message_to_sign,
+                    message_hash: message_to_sign.to_vec(),
                 },
             );
         }
@@ -254,7 +254,7 @@ mod tests {
         let data = SignData {
             sign_id: rng::get_rng().random::<[u8; 32]>().to_vec(),
             counterparties: vec![PartyIndex::new(2).unwrap()],
-            message_hash: tagged_hash(b"test-sign", &["Message to sign!".as_bytes()]),
+            message_hash: tagged_hash(b"test-sign", &["Message to sign!".as_bytes()]).to_vec(),
         };
 
         let (mut session, _) = SignSession::new(&parties[0], data).unwrap();

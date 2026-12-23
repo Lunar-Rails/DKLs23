@@ -92,6 +92,29 @@ pub const MAX_DEPTH: u8 = u8::MAX;
 /// This is the limit since we are not implementing hardened derivation.
 pub const MAX_CHILD_NUMBER: u32 = i32::MAX as u32; // This avoids a magic number warning
 
+/// The tweak of a child key: the left half of the BIP-32 HMAC as a scalar.
+///
+/// BIP-32 requires IL < n (curve order). We reduce modulo n then verify the
+/// value wasn't changed — if it was, IL >= n. Where a scalar is longer than
+/// the 32 bytes of IL, IL is zero-extended and is always below the order.
+fn tweak_from_hmac<C: DklsCurve>(hmac_bytes: &[u8; 64]) -> Result<C::Scalar, ErrorDeriv> {
+    let mut field_bytes = elliptic_curve::FieldBytes::<C>::default();
+    let padding = field_bytes
+        .len()
+        .checked_sub(CHAIN_CODE_LEN)
+        .ok_or_else(|| ErrorDeriv::new("BIP-32: curve scalars are shorter than 32 bytes"))?;
+    field_bytes[padding..].copy_from_slice(&hmac_bytes[..CHAIN_CODE_LEN]);
+
+    let tweak = <C::Scalar as Reduce<elliptic_curve::FieldBytes<C>>>::reduce(&field_bytes);
+    if tweak.to_repr() != field_bytes {
+        return Err(ErrorDeriv::new(
+            "BIP-32: HMAC left half >= curve order, child index is invalid",
+        ));
+    }
+
+    Ok(tweak)
+}
+
 impl<C: DklsCurve> DerivData<C> {
     /// Computes the "tweak" needed to derive a secret key. In the process,
     /// it also produces the chain code and the parent fingerprint.
@@ -116,21 +139,7 @@ impl<C: DklsCurve> DerivData<C> {
         let hmac_result = hmac_engine.finalize().into_bytes();
         let hmac_bytes: [u8; 64] = hmac_result.into();
 
-        // BIP-32 requires IL < n (curve order). We reduce modulo n then
-        // verify the value wasn't changed — if it was, IL >= n.
-        let tweak_bytes: [u8; CHAIN_CODE_LEN] = hmac_bytes[..CHAIN_CODE_LEN]
-            .try_into()
-            .expect("Half of hmac is guaranteed to be 32 bytes!");
-        let field_bytes: &elliptic_curve::FieldBytes<C> = tweak_bytes
-            .as_slice()
-            .try_into()
-            .expect("tweak_bytes length matches field size");
-        let tweak = <C::Scalar as Reduce<elliptic_curve::FieldBytes<C>>>::reduce(field_bytes);
-        if tweak.to_repr() != *field_bytes {
-            return Err(ErrorDeriv::new(
-                "BIP-32: HMAC left half >= curve order, child index is invalid",
-            ));
-        }
+        let tweak = tweak_from_hmac::<C>(&hmac_bytes)?;
 
         let chain_code: ChainCode = hmac_bytes[CHAIN_CODE_LEN..]
             .try_into()
@@ -334,19 +343,7 @@ impl<C: DklsCurve> PublicKeyPackage<C> {
         let hmac_result = hmac_engine.finalize().into_bytes();
         let hmac_bytes: [u8; 64] = hmac_result.into();
 
-        let tweak_bytes: [u8; CHAIN_CODE_LEN] = hmac_bytes[..CHAIN_CODE_LEN]
-            .try_into()
-            .expect("Half of hmac is guaranteed to be 32 bytes!");
-        let field_bytes: &elliptic_curve::FieldBytes<C> = tweak_bytes
-            .as_slice()
-            .try_into()
-            .expect("tweak_bytes length matches field size");
-        let tweak = <C::Scalar as Reduce<elliptic_curve::FieldBytes<C>>>::reduce(field_bytes);
-        if tweak.to_repr() != *field_bytes {
-            return Err(ErrorDeriv::new(
-                "BIP-32: HMAC left half >= curve order, child index is invalid",
-            ));
-        }
+        let tweak = tweak_from_hmac::<C>(&hmac_bytes)?;
 
         let generator = <C::AffinePoint as CurveAffine>::generator();
         let tweak_point = generator * tweak;
@@ -548,7 +545,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: message_to_sign,
+                    message_hash: message_to_sign.to_vec(),
                 },
             );
         }

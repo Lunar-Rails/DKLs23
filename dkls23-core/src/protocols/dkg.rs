@@ -1459,7 +1459,7 @@ mod tests {
             .map(|i| SignData {
                 sign_id: sign_id.to_vec(),
                 counterparties: vec![parties[1 - i].party_index],
-                message_hash,
+                message_hash: message_hash.to_vec(),
             })
             .collect();
         let phase1: Vec<_> = (0..2)

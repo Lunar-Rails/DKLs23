@@ -27,7 +27,8 @@ use crate::utilities::rng;
 use super::ot::extension::{deserialize_vec_prg, serialize_vec_prg};
 use crate::utilities::ot::base::{OTReceiver, OTSender, Seed};
 use crate::utilities::ot::extension::{
-    OTEDataToSender, OTEReceiver, OTESender, OteNonce, PRGOutput, BATCH_SIZE, KAPPA,
+    batch_size, extended_batch_size, OTEDataToSender, OTEReceiver, OTESender, OteNonce, PRGOutput,
+    KAPPA,
 };
 use crate::utilities::ot::ErrorOT;
 use rand::RngExt;
@@ -206,7 +207,7 @@ impl<C: DklsCurve> MulSender<C> {
     /// Will return `Err` if the public gadget or the OT extension state has
     /// incorrect dimensions.
     pub fn check_state(&self) -> Result<(), ErrorMul> {
-        if self.public_gadget.len() != BATCH_SIZE as usize {
+        if self.public_gadget.len() != batch_size::<C>() as usize {
             return Err(ErrorMul::new("Public gadget has incorrect length"));
         }
         self.ote_sender
@@ -253,9 +254,9 @@ impl<C: DklsCurve> MulSender<C> {
 
         // We compute the public gadget vector from the nonce, in the same way as in
         // https://gitlab.com/neucrypt/mpecdsa/-/blob/release/src/mul.rs.
-        let mut public_gadget: Vec<C::Scalar> = Vec::with_capacity(BATCH_SIZE as usize);
+        let mut public_gadget: Vec<C::Scalar> = Vec::with_capacity(batch_size::<C>() as usize);
         let mut counter = *nonce;
-        for _ in 0..BATCH_SIZE {
+        for _ in 0..batch_size::<C>() {
             counter += <C::Scalar as Field>::ONE;
             let counter_bytes = scalar_to_bytes::<C>(&counter);
             public_gadget.push(tagged_hash_as_scalar::<C>(
@@ -318,8 +319,8 @@ impl<C: DklsCurve> MulSender<C> {
 
         // For the correlation, let us first explain the case L = 1.
         // In this case, there are actually two correlations: one is
-        // made with BATCH_SIZE copies of a_tilde and the other with
-        // BATCH_SIZE copies of a_hat. We use two correlations in order
+        // made with batch_size copies of a_tilde and the other with
+        // batch_size copies of a_hat. We use two correlations in order
         // to get two outputs, as in DKLs19. Both of them will be used
         // in the OT extension with the same choice bits from the receiver.
         //
@@ -329,8 +330,8 @@ impl<C: DklsCurve> MulSender<C> {
         let mut correlation_tilde: Vec<Vec<C::Scalar>> = Vec::with_capacity(L as usize);
         let mut correlation_hat: Vec<Vec<C::Scalar>> = Vec::with_capacity(L as usize);
         for i in 0..L {
-            let correlation_tilde_i = vec![a_tilde[i as usize]; BATCH_SIZE as usize];
-            let correlation_hat_i = vec![a_hat[i as usize]; BATCH_SIZE as usize];
+            let correlation_tilde_i = vec![a_tilde[i as usize]; batch_size::<C>() as usize];
+            let correlation_hat_i = vec![a_hat[i as usize]; batch_size::<C>() as usize];
 
             correlation_tilde.push(correlation_tilde_i);
             correlation_hat.push(correlation_hat_i);
@@ -398,8 +399,8 @@ impl<C: DklsCurve> MulSender<C> {
         let mut verify_u: Vec<C::Scalar> = Vec::with_capacity(L as usize);
         for i in 0..L {
             // We compute the i-th row of the matrix r in bytes.
-            let mut entries_as_bytes: Vec<Vec<u8>> = Vec::with_capacity(BATCH_SIZE as usize);
-            for j in 0..BATCH_SIZE {
+            let mut entries_as_bytes: Vec<Vec<u8>> = Vec::with_capacity(batch_size::<C>() as usize);
+            for j in 0..batch_size::<C>() {
                 let entry = (chi_tilde[i as usize] * z_tilde[i as usize][j as usize])
                     + (chi_hat[i as usize] * z_hat[i as usize][j as usize]);
                 let entry_as_bytes = scalar_to_bytes::<C>(&entry);
@@ -436,7 +437,7 @@ impl<C: DklsCurve> MulSender<C> {
         let mut output: Vec<C::Scalar> = Vec::with_capacity(L as usize);
         for i in 0..L {
             let mut summation = <C::Scalar as Field>::ZERO;
-            for j in 0..BATCH_SIZE {
+            for j in 0..batch_size::<C>() {
                 summation += self.public_gadget[j as usize] * z_tilde[i as usize][j as usize];
             }
             output.push(summation);
@@ -468,15 +469,17 @@ impl<C: DklsCurve> MulReceiver<C> {
         &self,
         data_kept: Option<&MulDataToKeepReceiver<C>>,
     ) -> Result<(), ErrorMul> {
-        if self.public_gadget.len() != BATCH_SIZE as usize {
+        if self.public_gadget.len() != batch_size::<C>() as usize {
             return Err(ErrorMul::new("Public gadget has incorrect length"));
         }
         self.ote_receiver
             .check_state()
             .map_err(|error| ErrorMul::new(&error.description))?;
         if let Some(kept) = data_kept {
-            if kept.choice_bits.len() != BATCH_SIZE as usize
+            let row_len = (extended_batch_size::<C>() / 8) as usize;
+            if kept.choice_bits.len() != batch_size::<C>() as usize
                 || kept.extended_seeds.len() != KAPPA as usize
+                || kept.extended_seeds.iter().any(|row| row.len() != row_len)
             {
                 return Err(ErrorMul::new(
                     "Kept multiplication data has incorrect dimensions",
@@ -531,9 +534,9 @@ impl<C: DklsCurve> MulReceiver<C> {
 
         // We compute the public gadget vector from the nonce, in the same way as in
         // https://gitlab.com/neucrypt/mpecdsa/-/blob/release/src/mul.rs.
-        let mut public_gadget: Vec<C::Scalar> = Vec::with_capacity(BATCH_SIZE as usize);
+        let mut public_gadget: Vec<C::Scalar> = Vec::with_capacity(batch_size::<C>() as usize);
         let mut counter = *nonce;
-        for _ in 0..BATCH_SIZE {
+        for _ in 0..batch_size::<C>() {
             counter += <C::Scalar as Field>::ONE;
             let counter_bytes = scalar_to_bytes::<C>(&counter);
             public_gadget.push(tagged_hash_as_scalar::<C>(
@@ -584,9 +587,9 @@ impl<C: DklsCurve> MulReceiver<C> {
         // number b that the receiver inputs into the protocol. Hence, we
         // will denote b_tilde simply as b.
 
-        let mut choice_bits: Vec<bool> = Vec::with_capacity(BATCH_SIZE as usize);
+        let mut choice_bits: Vec<bool> = Vec::with_capacity(batch_size::<C>() as usize);
         let mut b = <C::Scalar as Field>::ZERO;
-        for i in 0..BATCH_SIZE {
+        for i in 0..batch_size::<C>() {
             let current_bit: bool = rng::get_rng().random();
             b += C::Scalar::conditional_select(
                 &<C::Scalar as Field>::ZERO,
@@ -607,7 +610,7 @@ impl<C: DklsCurve> MulReceiver<C> {
         let ote_sid = ["OT Extension protocol".as_bytes(), session_id].concat();
 
         let (extended_seeds, data_to_sender) =
-            match self.ote_receiver.run_phase1(&ote_sid, &choice_bits) {
+            match self.ote_receiver.run_phase1::<C>(&ote_sid, &choice_bits) {
                 Ok(values) => values,
                 Err(error) => {
                     return Err(ErrorMul::new(&format!(
@@ -713,8 +716,8 @@ impl<C: DklsCurve> MulReceiver<C> {
         let mut rows_r_as_bytes: Vec<Vec<u8>> = Vec::with_capacity(L as usize);
         for i in 0..L {
             // We compute the i-th row of the matrix r in bytes.
-            let mut entries_as_bytes: Vec<Vec<u8>> = Vec::with_capacity(BATCH_SIZE as usize);
-            for j in 0..BATCH_SIZE {
+            let mut entries_as_bytes: Vec<Vec<u8>> = Vec::with_capacity(batch_size::<C>() as usize);
+            for j in 0..batch_size::<C>() {
                 // The entry depends on the choice bits.
                 let mut entry = (-(chi_tilde[i as usize] * z_tilde[i as usize][j as usize]))
                     - (chi_hat[i as usize] * z_hat[i as usize][j as usize]);
@@ -754,7 +757,7 @@ impl<C: DklsCurve> MulReceiver<C> {
         let mut output: Vec<C::Scalar> = Vec::with_capacity(L as usize);
         for i in 0..L {
             let mut summation = <C::Scalar as Field>::ZERO;
-            for j in 0..BATCH_SIZE {
+            for j in 0..batch_size::<C>() {
                 summation += self.public_gadget[j as usize] * z_tilde[i as usize][j as usize];
             }
             let final_sum = (data_kept.b * data_received.gamma_sender[i as usize]) + summation;

@@ -168,8 +168,8 @@ pub fn re_key<C: DklsCurve>(
 
             // We sample the public gadget vector.
             let mut public_gadget: Vec<C::Scalar> =
-                Vec::with_capacity(ot::extension::BATCH_SIZE as usize);
-            for _ in 0..ot::extension::BATCH_SIZE {
+                Vec::with_capacity(ot::extension::batch_size::<C>() as usize);
+            for _ in 0..ot::extension::batch_size::<C>() {
                 public_gadget.push(C::Scalar::random(&mut rng::get_rng()));
             }
 

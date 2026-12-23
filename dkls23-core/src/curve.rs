@@ -1,9 +1,11 @@
 //! Trait abstraction for ECDSA curves supported by DKLs23.
 //!
 //! The [`DklsCurve`] supertrait bundles all `CurveArithmetic` bounds
-//! that the DKLs23 protocol requires. Both `k256::Secp256k1` and
-//! `p256::NistP256` satisfy these bounds via the blanket impl below.
+//! that the DKLs23 protocol requires. `k256::Secp256k1`, `p256::NistP256`
+//! and `p521::NistP521` satisfy these bounds via the blanket impl below.
 
+use elliptic_curve::array::typenum::Unsigned;
+use elliptic_curve::array::Array;
 use elliptic_curve::bigint::ArrayEncoding;
 use elliptic_curve::ops::Reduce;
 use elliptic_curve::point::AffineCoordinates;
@@ -14,6 +16,7 @@ use ff::{Field, PrimeField};
 use group::prime::{PrimeCurveAffine, PrimeGroup};
 use group::CurveAffine;
 use group::{Curve as GroupCurve, Group, GroupEncoding};
+use hash2curve::MapToCurve;
 
 /// RFC 9380 hash-to-curve, required by [`DklsCurve`].
 pub use hash2curve::GroupDigest;
@@ -30,9 +33,13 @@ pub use hash2curve::GroupDigest;
 /// whenever they write `C: DklsCurve`.
 ///
 /// The base OT uses [`GroupDigest`] to derive a point nobody knows the
-/// discrete logarithm of. For `k256` and `p256`, enable their
+/// discrete logarithm of. For `k256`, `p256` and `p521`, enable their
 /// `group-digest` feature; without it the compiler reports that
 /// `GroupDigest` is not implemented for the curve.
+///
+/// A curve whose scalars are longer than a SHA-256 output also hashes to
+/// scalars with its RFC 9380 suite, which is what the
+/// `Reduce<Array<u8, MapToCurve::Length>>` bound is for.
 pub trait DklsCurve:
     CurveArithmetic<
         AffinePoint: GroupEncoding
@@ -43,6 +50,7 @@ pub trait DklsCurve:
         > + AffineCoordinates<FieldRepr = elliptic_curve::FieldBytes<Self>>,
         Scalar: Reduce<Self::Uint>
                     + Reduce<elliptic_curve::FieldBytes<Self>>
+                    + Reduce<Array<u8, <Self as MapToCurve>::Length>>
                     + IsHigh
                     + Field
                     + PrimeField,
@@ -69,12 +77,23 @@ where
         > + AffineCoordinates<FieldRepr = elliptic_curve::FieldBytes<C>>
         + FromSec1Point<C>
         + ToSec1Point<C>,
-    <C as CurveArithmetic>::Scalar:
-        Reduce<C::Uint> + Reduce<elliptic_curve::FieldBytes<C>> + IsHigh + Field + PrimeField,
+    <C as CurveArithmetic>::Scalar: Reduce<C::Uint>
+        + Reduce<elliptic_curve::FieldBytes<C>>
+        + Reduce<Array<u8, <C as MapToCurve>::Length>>
+        + IsHigh
+        + Field
+        + PrimeField,
     <C as CurveArithmetic>::ProjectivePoint:
         Group + PrimeGroup + GroupCurve<Affine = <C as CurveArithmetic>::AffinePoint>,
     FieldBytesSize<C>: ModulusSize,
 {
+}
+
+/// Length in bytes of the canonical encoding of a scalar of `C`: 32 for
+/// secp256k1 and P-256, 66 for P-521.
+#[must_use]
+pub fn scalar_len<C: CurveArithmetic>() -> usize {
+    <FieldBytesSize<C> as Unsigned>::USIZE
 }
 
 /// Address derivation trait — implemented per curve-specific crate.

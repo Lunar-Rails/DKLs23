@@ -1788,7 +1788,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: message_to_sign,
+                    message_hash: message_to_sign.to_vec(),
                 },
             );
         }
@@ -2062,12 +2062,12 @@ mod tests {
         let data_one = SignData {
             sign_id: sign_id.clone(),
             counterparties: vec![two],
-            message_hash,
+            message_hash: message_hash.to_vec(),
         };
         let data_two = SignData {
             sign_id,
             counterparties: vec![one],
-            message_hash,
+            message_hash: message_hash.to_vec(),
         };
         let (_, _, from_one) = refreshed.sign_phase1(&data_one).unwrap();
         let (unique_two, kept_two, _) = parties[1].sign_phase1(&data_two).unwrap();
@@ -2100,12 +2100,12 @@ mod tests {
         let data_one = SignData {
             sign_id: sign_id.clone(),
             counterparties: vec![two],
-            message_hash,
+            message_hash: message_hash.to_vec(),
         };
         let data_two = SignData {
             sign_id,
             counterparties: vec![one],
-            message_hash,
+            message_hash: message_hash.to_vec(),
         };
         let (_, _, from_one) = one_refreshed.sign_phase1(&data_one).unwrap();
         let (unique_two, kept_two, _) = two_refreshed.sign_phase1(&data_two).unwrap();
@@ -2341,7 +2341,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: message_to_sign,
+                    message_hash: message_to_sign.to_vec(),
                 },
             );
         }

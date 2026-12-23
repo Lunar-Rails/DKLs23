@@ -97,16 +97,13 @@ pub struct InteractiveDLogProof<C: DklsCurve> {
 }
 
 /// Convert a short challenge byte slice (at most T/8 bytes) to a scalar
-/// by zero-extending to 32 bytes and reducing via `Reduce<FieldBytes<C>>`.
+/// by zero-extending to the length of a scalar and reducing via
+/// `Reduce<FieldBytes<C>>`.
 fn challenge_to_scalar<C: DklsCurve>(challenge: &[u8]) -> C::Scalar {
-    let mut extended = vec![0u8; 32 - challenge.len()];
-    extended.extend_from_slice(challenge);
-    // FieldBytes<C> is 32 bytes for both secp256k1 and P-256.
-    let field_bytes: &FieldBytes<C> = extended
-        .as_slice()
-        .try_into()
-        .expect("extended challenge length matches field size");
-    <C::Scalar as Reduce<FieldBytes<C>>>::reduce(field_bytes)
+    let mut extended = FieldBytes::<C>::default();
+    let padding = extended.len() - challenge.len();
+    extended[padding..].copy_from_slice(challenge);
+    <C::Scalar as Reduce<FieldBytes<C>>>::reduce(&extended)
 }
 
 impl<C: DklsCurve> InteractiveDLogProof<C> {

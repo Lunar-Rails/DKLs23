@@ -18,6 +18,8 @@ pub mod dkg;
 pub mod dkg_session;
 #[cfg(feature = "serde")]
 pub mod messages;
+#[cfg(all(test, feature = "insecure-rng", feature = "serde"))]
+mod pinned_transcripts;
 pub mod re_key;
 pub mod refresh;
 pub mod repair;
@@ -384,6 +386,11 @@ pub enum AbortReason {
         counterparty: PartyIndex,
         detail: String,
     },
+    /// The message hash is not a digest the curve signs (see
+    /// [`SignData::message_hash`](signing::SignData::message_hash)).
+    InvalidMessageHashLength {
+        got: usize,
+    },
 }
 
 impl fmt::Display for AbortReason {
@@ -480,6 +487,9 @@ impl fmt::Display for AbortReason {
                 write!(f, "{phase}")
             }
             Self::InvalidHex { detail } => write!(f, "invalid hex: {detail}"),
+            Self::InvalidMessageHashLength { got } => {
+                write!(f, "message hash of {got} bytes is not signed on this curve")
+            }
         }
     }
 }

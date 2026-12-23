@@ -482,7 +482,7 @@ mod tests {
                     .map(|p| p.party_index)
                     .filter(|&i| i != party.party_index)
                     .collect(),
-                message_hash,
+                message_hash: message_hash.to_vec(),
             };
             let (session, transmit) = SignSession::new(party, data).map_err(|a| a.reason)?;
             sessions.push(session);

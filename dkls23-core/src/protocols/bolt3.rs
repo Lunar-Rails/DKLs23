@@ -497,7 +497,7 @@ mod tests {
                 SignData {
                     sign_id: sign_id.to_vec(),
                     counterparties,
-                    message_hash: *message_hash,
+                    message_hash: message_hash.to_vec(),
                 },
             );
         }
